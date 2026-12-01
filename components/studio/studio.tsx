@@ -1,8 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { catalogList, nodeCatalog, nodeGroups } from "@/config/node-catalog";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { catalogList, nodeCatalog, nodeGroups, providerDefaults, type CloudProvider } from "@/config/node-catalog";
 import { buildModel, generateGraphFiles, publicPorts } from "@/generators/graph";
+import { createTracer, type FileTrace } from "@/generators/graph/trace";
+import { isStore } from "@/generators/graph/stores";
 import { downloadBlob, downloadFile } from "@/lib/download-file";
 import { downloadZip } from "@/lib/download-zip";
 import {
@@ -11,9 +13,11 @@ import {
 } from "@/lib/graph";
 import type { GraphNode, InfraGraph, NodeKind } from "@/types/graph";
 import { nodeGlyph, type Glyph } from "./icons";
-import { DND_TYPE, IsoCanvas, type CanvasStat, type Selection } from "./iso-canvas";
+import * as history from "@/lib/history";
+import type { History } from "@/lib/history";
+import { boardFromHash, shareUrl } from "@/lib/share";
+import { DND_TYPE, IsoCanvas, type CanvasHandle, type CanvasStat, type Selection } from "./iso-canvas";
 
-interface History { past: InfraGraph[]; present: InfraGraph; future: InfraGraph[] }
 
 const initialGraph = () => graphTemplates[0].graph();
 
@@ -42,15 +46,17 @@ const edgeStory: Partial<Record<`${NodeKind}>${NodeKind}`, (a: GraphNode, b: Gra
 };
 
 export default function Studio() {
-  const [history, setHistory] = useState<History>(() => ({ past: [], present: initialGraph(), future: [] }));
-  const graph = history.present;
+  const [hist, setHistory] = useState<History<InfraGraph>>(() => history.createHistory(initialGraph()));
+  const graph = hist.present;
   const [selection, setSelection] = useState<Selection>(null);
   const [fitKey, setFitKey] = useState(0);
   const [hydrated, setHydrated] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: "ok" | "warn" } | null>(null);
-  const [activePath, setActivePath] = useState("");
+  /** The file the user last opened, and the selection it was opened under. */
+  const [picked, setPicked] = useState({ path: "", key: "" });
   const [copied, setCopied] = useState(false);
   const importRef = useRef<HTMLInputElement>(null);
+  const canvasRef = useRef<CanvasHandle>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
 
   const flash = useCallback((text: string, tone: "ok" | "warn" = "ok") => {
@@ -59,27 +65,33 @@ export default function Studio() {
     noticeTimer.current = window.setTimeout(() => setNotice(null), 2800);
   }, []);
 
-  const commit = useCallback((next: InfraGraph | ((g: InfraGraph) => InfraGraph)) => setHistory((h) => {
-    const value = typeof next === "function" ? next(h.present) : next;
-    return value === h.present ? h : { past: [...h.past.slice(-60), h.present], present: value, future: [] };
-  }), []);
-  const replace = useCallback((next: (g: InfraGraph) => InfraGraph) => setHistory((h) => ({ ...h, present: next(h.present) })), []);
-  const checkpoint = useCallback(() => setHistory((h) => ({ past: [...h.past.slice(-60), h.present], present: h.present, future: [] })), []);
-  const undo = useCallback(() => setHistory((h) => h.past.length ? { past: h.past.slice(0, -1), present: h.past[h.past.length - 1], future: [h.present, ...h.future] } : h), []);
-  const redo = useCallback(() => setHistory((h) => h.future.length ? { past: [...h.past, h.present], present: h.future[0], future: h.future.slice(1) } : h), []);
+  const commit = useCallback((next: InfraGraph | ((g: InfraGraph) => InfraGraph)) => setHistory((h) => history.commit(h, next)), []);
+  const replace = useCallback((next: (g: InfraGraph) => InfraGraph) => setHistory((h) => history.replace(h, next)), []);
+  const checkpoint = useCallback(() => setHistory(history.checkpoint), []);
+  const undo = useCallback(() => setHistory(history.undo), []);
+  const redo = useCallback(() => setHistory(history.redo), []);
 
   // Hydrate from local storage after mount so server and client markup match.
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      try {
-        const saved = localStorage.getItem(GRAPH_STORAGE_KEY);
-        if (saved) setHistory({ past: [], present: parseGraph(saved), future: [] });
-      } catch { /* storage unavailable or corrupt: keep the template */ }
+      let shared: InfraGraph | null = null;
+      try { shared = boardFromHash(window.location.hash); }
+      catch (error) { flash(error instanceof Error ? error.message : "This share link could not be opened.", "warn"); }
+      if (shared) {
+        setHistory(history.createHistory(shared));
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+        flash(`Opened shared board “${shared.projectName}”.`);
+      } else {
+        try {
+          const saved = localStorage.getItem(GRAPH_STORAGE_KEY);
+          if (saved) setHistory(history.createHistory(parseGraph(saved)));
+        } catch { /* storage unavailable or corrupt: keep the template */ }
+      }
       setHydrated(true);
       setFitKey((k) => k + 1);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [flash]);
   useEffect(() => {
     if (!hydrated) return;
     try { localStorage.setItem(GRAPH_STORAGE_KEY, JSON.stringify(graph)); } catch { /* ignore */ }
@@ -88,9 +100,51 @@ export default function Studio() {
   const files = useMemo(() => generateGraphFiles(graph), [graph]);
   const warnings = useMemo(() => lintGraph(graph), [graph]);
   const model = useMemo(() => buildModel(graph), [graph]);
+  const tracer = useMemo(() => createTracer(graph, files), [graph, files]);
+  const traceFor = useCallback((sel: Selection): FileTrace[] => {
+    if (!sel) return [];
+    if (sel.type === "node") return tracer.node(sel.id);
+    const edge = graph.edges.find((e) => e.id === sel.id);
+    return edge ? tracer.edge(edge.from, edge.to) : [];
+  }, [graph.edges, tracer]);
+  const trace = useMemo(() => traceFor(selection), [selection, traceFor]);
+  const hitsByPath = useMemo(() => new Map(trace.map((t) => [t.path, new Set(t.lines)])), [trace]);
+  // Show the file the user picked, unless the current selection generated nothing in it:
+  // then jump to the first file the selection did generate.
+  const selectionKey = selection ? `${selection.type}:${selection.id}` : "";
+  const activePath = picked.key === selectionKey || !trace.length || hitsByPath.has(picked.path) ? picked.path : trace[0].path;
+  const setActivePath = (path: string) => setPicked({ path, key: selectionKey });
   const selectedFile = files.find((file) => file.path === activePath) ?? files[0];
+  const selectedHits = selectedFile ? hitsByPath.get(selectedFile.path) : undefined;
   const selectedNode = selection?.type === "node" ? graph.nodes.find((n) => n.id === selection.id) : undefined;
   const selectedEdge = selection?.type === "edge" ? graph.edges.find((e) => e.id === selection.id) : undefined;
+  const codeRef = useRef<HTMLPreElement>(null);
+  const filesRef = useRef<HTMLElement>(null);
+
+  const select = setSelection;
+
+  // Keep the first highlighted line in view inside the code pane (never scrolls the page).
+  const firstHit = selectedHits ? Math.min(...selectedHits) : -1;
+  useEffect(() => {
+    const pre = codeRef.current;
+    if (!pre) return;
+    if (firstHit < 0) return;
+    const line = pre.querySelector<HTMLElement>(`[data-line="${firstHit}"]`);
+    if (line) pre.scrollTo({ top: Math.max(line.offsetTop - 48, 0), behavior: "smooth" });
+  }, [firstHit, selectedFile?.path, selection]);
+
+  function openFile(path: string) {
+    setActivePath(path);
+    filesRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  function onCodeClick(e: ReactMouseEvent<HTMLPreElement>) {
+    if (!selectedFile || window.getSelection()?.toString()) return;
+    const line = (e.target as HTMLElement).closest<HTMLElement>("[data-line]");
+    const owner = line && tracer.owners.get(selectedFile.path)?.[Number(line.dataset.line)];
+    if (owner) select({ type: "node", id: owner });
+  }
+  const traceLabel = selectedNode?.name ?? (selectedEdge ? `${graph.nodes.find((n) => n.id === selectedEdge.from)?.name} → ${graph.nodes.find((n) => n.id === selectedEdge.to)?.name}` : "");
+  const tracedLines = trace.reduce((sum, t) => sum + t.lines.length, 0);
 
   const removeSelection = useCallback(() => {
     if (!selection) return;
@@ -142,7 +196,7 @@ export default function Studio() {
     const t = graphTemplates.find((x) => x.id === id);
     if (!t) return;
     commit(t.graph());
-    setSelection(null); setActivePath(""); setFitKey((k) => k + 1);
+    setSelection(null); setPicked({ path: "", key: "" }); setFitKey((k) => k + 1);
     flash(`${t.name} loaded.`);
   }
   async function importJson(file?: File) {
@@ -151,14 +205,24 @@ export default function Studio() {
     catch (error) { flash(error instanceof Error ? error.message : "Import failed.", "warn"); }
     if (importRef.current) importRef.current.value = "";
   }
+  async function copyShareLink() {
+    const url = shareUrl(graph, window.location.origin + window.location.pathname);
+    try { await navigator.clipboard.writeText(url); flash("Share link copied. Anyone with it opens this board; nothing is uploaded."); }
+    catch { window.prompt("Copy this share link:", url); }
+  }
+  async function exportPng() {
+    try { await canvasRef.current?.exportPng(`${graph.projectName}-board.png`); flash("Board image downloaded."); }
+    catch (error) { flash(error instanceof Error ? error.message : "Export failed.", "warn"); }
+  }
+
   async function copy() {
     if (!selectedFile) return;
     try { await navigator.clipboard.writeText(selectedFile.content); setCopied(true); window.setTimeout(() => setCopied(false), 1400); }
     catch { flash("Clipboard is not available here.", "warn"); }
   }
 
-  const runtimeCount = graph.nodes.filter((n) => ["app", "postgres", "redis", "nginx"].includes(n.kind)).length;
-  const pipeline = [model.actions && "Actions", model.jenkins && "Jenkins"].filter(Boolean).join(" + ") || "—";
+  const runtimeCount = graph.nodes.filter((n) => n.kind === "app" || n.kind === "nginx" || isStore(n.kind)).length;
+  const pipeline = [model.actions && "Actions", model.jenkins && "Jenkins", model.gitlab && "GitLab"].filter(Boolean).join(" + ") || "—";
   const ports = model.apps.length || model.proxies.length ? publicPorts(model).filter((p) => p !== 22) : [];
   const stats: CanvasStat[] = [
     { label: "Services", value: String(runtimeCount), icon: <Ico d="M4 7l8-4 8 4-8 4-8-4Zm0 5 8 4 8-4M4 17l8 4 8-4"/> },
@@ -182,8 +246,14 @@ export default function Studio() {
         {graphTemplates.map((t) => <button key={t.id} type="button" onClick={() => loadTemplate(t.id)} title={t.description}>{t.name}</button>)}
       </div>
       <div className="studio-actions">
-        <button type="button" className="ghost" onClick={undo} disabled={!history.past.length} title="Undo (Ctrl+Z)" aria-label="Undo"><Ico d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></button>
-        <button type="button" className="ghost" onClick={redo} disabled={!history.future.length} title="Redo (Ctrl+Shift+Z)" aria-label="Redo"><Ico d="m15 14 5-5-5-5M20 9H10a6 6 0 0 0 0 12h3"/></button>
+        <button type="button" className="ghost" onClick={undo} disabled={!hist.past.length} title="Undo (Ctrl+Z)" aria-label="Undo"><Ico d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></button>
+        <button type="button" className="ghost" onClick={redo} disabled={!hist.future.length} title="Redo (Ctrl+Shift+Z)" aria-label="Redo"><Ico d="m15 14 5-5-5-5M20 9H10a6 6 0 0 0 0 12h3"/></button>
+        <button type="button" className="ghost" onClick={() => void copyShareLink()} disabled={!graph.nodes.length} title="Copy a link that opens this exact board">
+          <Ico d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/> Share
+        </button>
+        <button type="button" className="ghost" onClick={() => void exportPng()} disabled={!graph.nodes.length} title="Download the board as an image">
+          <Ico d="M4 5h16v14H4zM4 15l4-4 4 4 3-3 5 5M15 9h.01"/> PNG
+        </button>
         <button type="button" className="ghost" onClick={() => importRef.current?.click()}>Import</button>
         <input ref={importRef} hidden type="file" accept="application/json,.json" onChange={(e) => void importJson(e.target.files?.[0])}/>
         <button type="button" className="ghost" onClick={() => downloadBlob(new Blob([JSON.stringify(graph, null, 2)], { type: "application/json" }), `${graph.projectName}.board.json`)}>Export</button>
@@ -213,33 +283,45 @@ export default function Studio() {
 
       <section className="studio-stage" aria-label="Board">
         <IsoCanvas graph={graph} selection={selection} stats={stats} fitKey={fitKey}
-          onSelect={setSelection} onMoveStart={checkpoint}
+          onSelect={select} onMoveStart={checkpoint}
           onMove={(id, x, y) => replace((g) => updateNode(g, id, { x, y }))}
-          onConnect={connect} onDropKind={add}/>
+          onConnect={connect} onDropKind={add} onNotice={(text) => flash(text, "warn")} handleRef={canvasRef}/>
       </section>
 
       <aside className="studio-inspector" aria-label="Inspector">
         {selectedNode ? <NodeInspector key={selectedNode.id} node={selectedNode} graph={graph}
           onChange={(patch, record) => (record ? commit : replace)((g) => updateNode(g, selectedNode.id, patch))}
           onRename={(name) => commit((g) => updateNode(g, selectedNode.id, { name: uniqueName(g, name, selectedNode.id) }))}
-          onSelect={setSelection} onRemove={removeSelection}/>
-          : selectedEdge ? <EdgeInspector graph={graph} edgeId={selectedEdge.id} onRemove={removeSelection} onSelect={setSelection}/>
-          : <Overview graph={graph} warnings={warnings} onSelect={setSelection}/>}
+          onSelect={select} onRemove={removeSelection}
+          code={<CodeLinks trace={trace} active={selectedFile?.path} onOpen={openFile}/>}/>
+          : selectedEdge ? <EdgeInspector graph={graph} edgeId={selectedEdge.id} onRemove={removeSelection} onSelect={select}
+            code={<CodeLinks trace={trace} active={selectedFile?.path} onOpen={openFile}/>}/>
+          : <Overview graph={graph} warnings={warnings} onSelect={select}/>}
       </aside>
     </div>
 
-    <section className="studio-files" aria-label="Generated files">
+    <section ref={filesRef} className="studio-files" aria-label="Generated files">
       <header>
         <div><p className="studio-kicker">Generated output</p><h2>{files.length ? `${files.length} files from your board` : "Add components to generate files"}</h2></div>
         <div className="file-chips">
-          {[["Docker", files.some((f) => f.path.endsWith("Dockerfile"))], ["Compose", files.some((f) => f.path === "docker-compose.yml")], ["GitHub Actions", !!model.actions], ["Jenkins", !!model.jenkins], ["Terraform", !!model.terraform], ["Ansible", !!model.ansible]]
+          {[["Docker", files.some((f) => f.path.endsWith("Dockerfile"))], ["Compose", files.some((f) => f.path === "docker-compose.yml")], ["GitHub Actions", !!model.actions], ["Jenkins", !!model.jenkins], ["GitLab CI", !!model.gitlab], ["Kubernetes", !!model.cluster], ["Terraform", !!model.terraform], ["Ansible", !!model.ansible]]
             .map(([label, on]) => <span key={String(label)} data-on={on}>{label}</span>)}
         </div>
       </header>
-      {files.length ? <div className="studio-code">
-        <nav>{files.map((file) => <button type="button" key={file.path} aria-current={selectedFile?.path === file.path ? "page" : undefined} onClick={() => setActivePath(file.path)}>
-          <span className="file-dot" data-lang={file.language}/>{file.path}
-        </button>)}</nav>
+      {selection && <div className="trace-bar" role="status">
+        <span className="trace-dot"/>
+        {trace.length
+          ? <span>Showing <b>{tracedLines}</b> line{tracedLines === 1 ? "" : "s"} from <b>{traceLabel}</b> in {trace.length} file{trace.length === 1 ? "" : "s"}</span>
+          : <span><b>{traceLabel}</b> doesn&apos;t generate any lines yet. Connect it to something.</span>}
+        <button type="button" onClick={() => setSelection(null)}>Clear</button>
+      </div>}
+      {files.length ? <div className={`studio-code${selection ? " is-tracing" : ""}`}>
+        <nav>{files.map((file) => {
+          const hits = hitsByPath.get(file.path)?.size;
+          return <button type="button" key={file.path} data-traced={hits ? true : undefined} aria-current={selectedFile?.path === file.path ? "page" : undefined} onClick={() => setActivePath(file.path)}>
+            <span className="file-dot" data-lang={file.language}/><span className="file-name">{file.path}</span>{hits ? <b className="file-hits">{hits}</b> : null}
+          </button>;
+        })}</nav>
         {selectedFile && <div className="studio-code-body">
           <div className="studio-code-bar">
             <strong>{selectedFile.path}</strong>
@@ -248,7 +330,10 @@ export default function Studio() {
               <button type="button" onClick={() => downloadFile(selectedFile)}>Download</button>
             </div>
           </div>
-          <pre><code>{selectedFile.content.split("\n").map((line, i) => <span key={i} className="code-line"><i>{i + 1}</i>{line || " "}</span>)}</code></pre>
+          <pre ref={codeRef} onClick={onCodeClick} title="Click a line to select the tile that generated it"><code>{selectedFile.content.split("\n").map((line, i) => {
+            const owner = tracer.owners.get(selectedFile.path)?.[i];
+            return <span key={i} data-line={i} className={`code-line${selectedHits?.has(i) ? " is-hit" : ""}${owner ? " has-owner" : ""}`}><i>{i + 1}</i>{line || " "}</span>;
+          })}</code></pre>
         </div>}
       </div> : <div className="studio-files-empty">Drop an <b>App service</b> onto the board to generate a Dockerfile and Compose file.</div>}
     </section>
@@ -259,8 +344,19 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   return <label className="insp-field"><span>{label}</span>{children}</label>;
 }
 
-function NodeInspector({ node, graph, onChange, onRename, onSelect, onRemove }: {
-  node: GraphNode; graph: InfraGraph;
+function CodeLinks({ trace, active, onOpen }: { trace: FileTrace[]; active?: string; onOpen: (path: string) => void }) {
+  return <div className="insp-section">
+    <h3>Generated code <small>{trace.reduce((n, t) => n + t.lines.length, 0)} lines</small></h3>
+    {trace.length ? <ul className="insp-code">{trace.map((t) => <li key={t.path}>
+      <button type="button" aria-current={t.path === active ? "true" : undefined} onClick={() => onOpen(t.path)}>
+        <span className="insp-code-path">{t.path}</span><small>{t.lines.length === 1 ? `line ${t.lines[0] + 1}` : `${t.lines.length} lines`}</small>
+      </button>
+    </li>)}</ul> : <p className="insp-muted">Nothing generated yet. Connect this to another component.</p>}
+  </div>;
+}
+
+function NodeInspector({ node, graph, onChange, onRename, onSelect, onRemove, code }: {
+  node: GraphNode; graph: InfraGraph; code: ReactNode;
   onChange: (patch: Partial<GraphNode>, record: boolean) => void;
   onRename: (name: string) => void;
   onSelect: (s: Selection) => void;
@@ -281,11 +377,12 @@ function NodeInspector({ node, graph, onChange, onRename, onSelect, onRemove }: 
       <input value={name} spellCheck={false} onChange={(e) => setName(e.target.value.toLowerCase())} onBlur={() => { onRename(name); setName(serviceName(name)); }}
         onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}/>
     </Field>
-    {visible.map((field) => <Field key={field.key} label={field.label}>
+    {visible.map((field) => <Field key={`${field.key}-${field.label}`} label={field.label}>
       {field.type === "select"
         ? <select value={node.props[field.key] ?? ""} onChange={(e) => {
           const props = { ...node.props, [field.key]: e.target.value };
           if (node.kind === "app" && field.key === "framework") props.port = e.target.value === "nextjs" ? "3000" : "8080";
+          if (node.kind === "server" && field.key === "provider" && e.target.value in providerDefaults) Object.assign(props, providerDefaults[e.target.value as CloudProvider]);
           onChange({ props }, true);
         }}>{field.options!.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}</select>
         : <input type={field.type === "number" ? "number" : "text"} min={field.type === "number" ? 1 : undefined} max={field.type === "number" ? 65535 : undefined}
@@ -305,11 +402,12 @@ function NodeInspector({ node, graph, onChange, onRename, onSelect, onRemove }: 
       })}</ul> : <p className="insp-muted">Drag the <b>+</b> handle on the tile to another component.</p>}
       {targets.length > 0 && <p className="insp-muted">Can connect to: {targets.join(", ")}.</p>}
     </div>
+    {code}
     <button type="button" className="insp-remove" onClick={onRemove}>Remove {node.name}</button>
   </div>;
 }
 
-function EdgeInspector({ graph, edgeId, onRemove, onSelect }: { graph: InfraGraph; edgeId: string; onRemove: () => void; onSelect: (s: Selection) => void }) {
+function EdgeInspector({ graph, edgeId, onRemove, onSelect, code }: { graph: InfraGraph; edgeId: string; onRemove: () => void; onSelect: (s: Selection) => void; code: ReactNode }) {
   const edge = graph.edges.find((e) => e.id === edgeId)!;
   const a = graph.nodes.find((n) => n.id === edge.from), b = graph.nodes.find((n) => n.id === edge.to);
   if (!a || !b) return null;
@@ -323,6 +421,7 @@ function EdgeInspector({ graph, edgeId, onRemove, onSelect }: { graph: InfraGrap
       <span>→</span>
       <button type="button" onClick={() => onSelect({ type: "node", id: b.id })}>{nodeCatalog[b.kind].label}<b>{b.name}</b></button>
     </div>
+    {code}
     <button type="button" className="insp-remove" onClick={onRemove}>Remove connection</button>
   </div>;
 }
@@ -343,6 +442,7 @@ function Overview({ graph, warnings, onSelect }: { graph: InfraGraph; warnings: 
       <ol className="insp-steps">
         <li>Drag components from the left onto a tile.</li>
         <li>Drag a tile&apos;s <b>+</b> handle onto another to connect them.</li>
+        <li>Click a tile or connection to highlight the code it generates; click a code line to find its tile.</li>
         <li>Move tiles by dragging; pan the board by dragging empty space.</li>
         <li>Download the ZIP when the files look right.</li>
       </ol>

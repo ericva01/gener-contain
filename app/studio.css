@@ -69,7 +69,7 @@
 .iso-empty .sub{fill:#8a958f;font-size:15px;font-weight:500}
 
 /* HUD over the stage */
-.iso-hud{position:absolute;top:12px;left:12px;z-index:2;display:flex;flex-wrap:wrap;gap:8px;max-width:calc(100% - 250px);pointer-events:none}
+.iso-hud{position:absolute;top:12px;left:12px;z-index:2;display:flex;flex-wrap:wrap;gap:8px;max-width:calc(100% - 380px);pointer-events:none}
 .iso-stat{min-width:86px;border:1px solid #cfccc3;border-radius:9px;background:#f9f7f1f0;padding:8px 12px 7px;box-shadow:0 1px 0 #fff inset,0 2px 6px #1d2a3310}
 .iso-stat span{display:flex;align-items:center;gap:5px;color:#5c625e;font:700 9.5px var(--mono);letter-spacing:.08em;text-transform:uppercase}
 .iso-stat svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -181,3 +181,45 @@
   .studio-project input{width:110px}
 }
 @media (prefers-reduced-motion:reduce){.slab-ring{animation:none}.packet{display:none}}
+
+/* Tile → code tracing */
+.trace-bar{display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line);background:#fff6ea;padding:9px 18px;color:#5b4a2e;font-size:12px}
+.trace-bar b{color:var(--ink);font-family:var(--mono)}
+.trace-bar button{margin-left:auto;border:1px solid #e2cfae;border-radius:7px;background:#fff;padding:4px 10px;color:#6b5634;font-size:11px;font-weight:700}
+.trace-dot{width:10px;height:10px;flex:none;border:1.6px solid var(--ink);border-radius:50%;background:#f0a96b;animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 5px #f0a96b33}}
+.studio-code nav .file-name{min-width:0;overflow-wrap:anywhere}
+.file-hits{margin-left:auto;flex:none;border-radius:999px;background:#f0a96b;padding:1px 7px;color:#2b2622;font:700 10px var(--mono)}
+.studio-code.is-tracing nav button:not([data-traced]){opacity:.42}
+.studio-code nav button[data-traced]{color:#f3e5d3}
+.studio-code pre{position:relative;scroll-behavior:smooth}
+.code-line{border-left:3px solid transparent;transition:background .15s}
+.code-line.has-owner{cursor:pointer}
+.code-line.has-owner:hover{background:#ffffff0d}
+.studio-code.is-tracing .code-line:not(.is-hit){opacity:.5}
+.code-line.is-hit{border-left-color:#f0a96b;background:#f0a96b1f;opacity:1}
+.code-line.is-hit i{color:#f0c79f}
+.insp-code{display:grid;gap:5px;margin:0;padding:0;list-style:none}
+.insp-code button{display:flex;width:100%;align-items:center;gap:8px;border:1px solid #e1e4dd;border-radius:8px;background:#fff;padding:7px 9px;text-align:left}
+.insp-code button:hover{border-color:var(--ink)}
+.insp-code button[aria-current=true]{border-color:#f0a96b;background:#fff6ea}
+.insp-code-path{min-width:0;overflow-wrap:anywhere;font:700 11px var(--mono)}
+.insp-code small{margin-left:auto;flex:none;color:#8a938d;font-size:10px}
+@media (prefers-reduced-motion:reduce){.trace-dot{animation:none}.studio-code pre{scroll-behavior:auto}}
+
+/* Request replay */
+.journey-on .packet{display:none}
+.journey-on .iso-edge:not(.is-selected) .edge-line{opacity:.28}
+.journey-trail{fill:none;stroke:#f0a96b;stroke-width:4;stroke-linecap:round;opacity:.35}
+.iso-stat.is-live{border-color:var(--ink);background:#fff6ea;box-shadow:0 3px 0 var(--ink)}
+.iso-stat.is-live b{color:#b4621f}
+.iso-controls>button:disabled{opacity:.45;cursor:not-allowed;box-shadow:none;transform:none}
+.iso-controls .iso-close{width:34px;justify-content:center;padding:0;font-size:18px}
+.iso-caption{position:absolute;left:50%;bottom:40px;z-index:2;display:flex;max-width:calc(100% - 32px);align-items:center;gap:10px;transform:translateX(-50%);border:2px solid var(--ink);border-radius:999px;background:var(--paper);padding:7px 14px;box-shadow:0 3px 0 var(--ink);color:var(--ink);font:12px var(--mono);white-space:nowrap}
+.iso-caption b{border-radius:999px;background:var(--ink);padding:2px 8px;color:#fff;font-size:10px}
+.iso-caption span{overflow:hidden;text-overflow:ellipsis}
+.iso-caption i{color:#b4621f;font-style:normal;font-weight:700}
+.iso-stage.is-compact{height:100%;min-height:420px}
+.iso-stage.is-compact .iso-stat{min-width:0;padding:6px 9px}
+.iso-stage.is-compact .iso-stat b{font-size:13px}
+@media (max-width:860px){.iso-caption{bottom:12px;font-size:11px}}

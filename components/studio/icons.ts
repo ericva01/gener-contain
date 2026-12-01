@@ -1,4 +1,4 @@
-import { siAnsible, siDocker, siGithub, siGithubactions, siJenkins, siNextdotjs, siNginx, siPostgresql, siReact, siRedis, siSpringboot, siTerraform, siUbuntu } from "simple-icons";
+import { siAnsible, siDigitalocean, siDocker, siGithub, siGithubactions, siGitlab, siGooglecloud, siJenkins, siKubernetes, siMongodb, siMysql, siNextdotjs, siNginx, siPostgresql, siRabbitmq, siReact, siRedis, siSpringboot, siTerraform, siUbuntu } from "simple-icons";
 import type { GraphNode } from "@/types/graph";
 
 export interface Glyph { path: string; mode: "fill" | "stroke" }
@@ -17,17 +17,23 @@ export function nodeGlyph(node: GraphNode): Glyph {
     case "app": return node.props.framework === "react" ? si(siReact) : node.props.framework === "spring-boot" ? si(siSpringboot) : si(siNextdotjs);
     case "nginx": return si(siNginx);
     case "postgres": return si(siPostgresql);
+    case "mysql": return si(siMysql);
+    case "mongodb": return si(siMongodb);
     case "redis": return si(siRedis);
+    case "rabbitmq": return si(siRabbitmq);
     case "github": return si(siGithub);
     case "actions": return si(siGithubactions);
     case "jenkins": return si(siJenkins);
+    case "gitlab": return si(siGitlab);
     case "registry": return si(siDocker);
-    case "server": return si(siUbuntu);
+    case "server": return node.props.provider === "digitalocean" ? si(siDigitalocean) : node.props.provider === "gcp" ? si(siGooglecloud) : si(siUbuntu);
+    case "kubernetes": return si(siKubernetes);
     case "terraform": return si(siTerraform);
     case "ansible": return si(siAnsible);
   }
 }
 
+const providerLabel: Record<string, string> = { aws: "aws", digitalocean: "do", gcp: "gcp" };
 const frameworkLabel: Record<string, string> = { nextjs: "next.js", react: "react", "spring-boot": "spring" };
 
 /** Short technical caption shown in the pill above a node. */
@@ -39,13 +45,18 @@ export function nodeCaption(node: GraphNode): string {
       case "app": return `${frameworkLabel[p.framework] ?? "app"} :${p.port}`;
       case "nginx": return `nginx :${p.port}`;
       case "postgres": return `postgres:${p.version}`;
+      case "mysql": return `mysql:${p.version}`;
+      case "mongodb": return `mongo:${p.version}`;
       case "redis": return `redis:${p.version}`;
+      case "rabbitmq": return `rabbitmq:${p.version}`;
       case "github": return p.repository || "github";
       case "actions": return "github actions";
       case "jenkins": return "Jenkinsfile";
+      case "gitlab": return ".gitlab-ci.yml";
       case "registry": return `${p.host === "docker.io" ? "hub" : p.host}/${p.namespace}`;
-      case "server": return `${p.instanceType} · ${p.region}`;
-      case "terraform": return "terraform · aws";
+      case "server": return `${providerLabel[p.provider] ?? "aws"} · ${p.instanceType}`;
+      case "kubernetes": return p.namespace ? `k8s · ns ${p.namespace}` : "kubernetes";
+      case "terraform": return "terraform";
       case "ansible": return "ansible playbook";
     }
   })();

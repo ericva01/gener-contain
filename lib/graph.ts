@@ -1,4 +1,5 @@
 import { nodeCatalog } from "@/config/node-catalog";
+import { STORE_KINDS, isStore } from "@/generators/graph/stores";
 import type { EdgeFlow, GraphEdge, GraphNode, InfraGraph, NodeKind } from "@/types/graph";
 
 export const GRID_SIZE = 12;
@@ -8,14 +9,15 @@ export const GRAPH_STORAGE_KEY = "configcraft:graph";
 export const connectionRules: Record<NodeKind, NodeKind[]> = {
   user: ["nginx", "app"],
   nginx: ["app"],
-  app: ["postgres", "redis", "app"],
-  postgres: [],
-  redis: [],
+  app: [...STORE_KINDS, "app"],
+  postgres: [], mysql: [], mongodb: [], redis: [], rabbitmq: [],
   github: ["actions", "jenkins"],
-  actions: ["registry", "server"],
-  jenkins: ["registry", "server"],
-  registry: ["server"],
+  actions: ["registry", "server", "kubernetes"],
+  jenkins: ["registry", "server", "kubernetes"],
+  gitlab: ["registry", "server", "kubernetes"],
+  registry: ["server", "kubernetes"],
   server: [],
+  kubernetes: [],
   terraform: ["server"],
   ansible: ["server"],
 };
@@ -23,17 +25,18 @@ export const connectionRules: Record<NodeKind, NodeKind[]> = {
 const connectionHints: Partial<Record<NodeKind, string>> = {
   user: "Visitors can reach Nginx or an app.",
   nginx: "Nginx proxies to app services.",
-  app: "Apps can use PostgreSQL, Redis, or call another app.",
+  app: "Apps can use a database, cache or queue, or call another app.",
   github: "A repository triggers GitHub Actions or Jenkins.",
-  actions: "CI pushes to a registry or deploys to a VM.",
-  jenkins: "CI pushes to a registry or deploys to a VM.",
-  registry: "The registry ships images to a VM.",
+  actions: "CI pushes to a registry or deploys to a VM or cluster.",
+  jenkins: "CI pushes to a registry or deploys to a VM or cluster.",
+  gitlab: "CI pushes to a registry or deploys to a VM or cluster.",
+  registry: "The registry ships images to a VM or Kubernetes.",
   terraform: "Terraform provisions Cloud VMs.",
   ansible: "Ansible configures Cloud VMs.",
 };
 
 export function edgeFlow(from: NodeKind, to: NodeKind): EdgeFlow {
-  if (to === "postgres" || to === "redis") return "data";
+  if (isStore(to)) return "data";
   if (from === "user" || from === "nginx" || (from === "app" && to === "app")) return "request";
   return "delivery";
 }
@@ -142,12 +145,15 @@ export function lintGraph(graph: InfraGraph): GraphWarning[] {
       if (!incoming(n.id).length && graph.nodes.some((x) => x.kind === "user" || x.kind === "nginx")) out.push({ nodeId: n.id, level: "info", text: `${n.name} has no inbound traffic; it is internal only.` });
     }
     if (n.kind === "nginx" && !outgoing(n.id).length) out.push({ nodeId: n.id, level: "warn", text: `${n.name}: connect Nginx to an app to proxy it.` });
-    if ((n.kind === "postgres" || n.kind === "redis") && !incoming(n.id).length) out.push({ nodeId: n.id, level: "info", text: `${n.name} isn't used by any app yet.` });
+    if (isStore(n.kind) && !incoming(n.id).length) out.push({ nodeId: n.id, level: "info", text: `${n.name} isn't used by any app yet.` });
+    if (n.kind === "app" && n.props.framework === "spring-boot" && outgoing(n.id).filter((x) => x.kind === "postgres" || x.kind === "mysql").length > 1) out.push({ nodeId: n.id, level: "warn", text: `${n.name}: Spring Boot gets one datasource; only the last SQL database wins.` });
     if ((n.kind === "actions" || n.kind === "jenkins") && !incoming(n.id).some((x) => x.kind === "github")) out.push({ nodeId: n.id, level: "info", text: `${n.name}: connect a GitHub repo to trigger it.` });
-    if (n.kind === "registry" && !incoming(n.id).length) out.push({ nodeId: n.id, level: "warn", text: "Docker Hub: connect GitHub Actions or Jenkins to push images." });
+    if (n.kind === "registry" && !incoming(n.id).length) out.push({ nodeId: n.id, level: "warn", text: "Docker Hub: connect a CI tile (Actions, Jenkins or GitLab) to push images." });
+    if (n.kind === "kubernetes" && !graph.nodes.some((x) => x.kind === "app")) out.push({ nodeId: n.id, level: "info", text: "Kubernetes: add an App service to generate Deployments." });
+    if (n.kind === "kubernetes" && !graph.nodes.some((x) => x.kind === "registry")) out.push({ nodeId: n.id, level: "info", text: "Kubernetes pulls images: add Docker Hub so manifests point at real image names." });
     if ((n.kind === "terraform" || n.kind === "ansible") && !outgoing(n.id).length) out.push({ nodeId: n.id, level: "warn", text: `${nodeCatalog[n.kind].label}: connect it to a Cloud VM.` });
     // Host port collisions for things published on the same Docker host.
-    const published = n.kind === "nginx" ? port : (n.kind === "postgres" || n.kind === "redis") ? port : undefined;
+    const published = n.kind === "nginx" || isStore(n.kind) ? port : undefined;
     if (published) { const other = ports.get(published); if (other) out.push({ nodeId: n.id, level: "warn", text: `${n.name} and ${other} both publish host port ${published}.` }); else ports.set(published, n.name); }
   }
   return out;
@@ -186,6 +192,14 @@ export const graphTemplates: GraphTemplate[] = [
       { kind: "user", x: 0, y: 7 }, { kind: "nginx", x: 3, y: 7 }, { kind: "app", name: "api", x: 6, y: 7, props: { framework: "spring-boot", port: "8080" } }, { kind: "postgres", x: 9, y: 7 },
       { kind: "github", x: 3, y: 1 }, { kind: "jenkins", x: 6, y: 1 }, { kind: "registry", x: 9, y: 1 }, { kind: "server", x: 11, y: 4 }, { kind: "ansible", x: 11, y: 8 },
     ], [[0, 1], [1, 2], [2, 3], [4, 5], [5, 6], [6, 7], [8, 7]]),
+  },
+  {
+    id: "k8s-gitlab", name: "Kubernetes + GitLab", description: "Microservices with MySQL and RabbitMQ on a cluster",
+    graph: () => build("orders", [
+      { kind: "user", x: 0, y: 6 }, { kind: "nginx", x: 3, y: 6 }, { kind: "app", name: "web", x: 6, y: 4 }, { kind: "app", name: "api", x: 6, y: 8, props: { framework: "spring-boot", port: "8080" } },
+      { kind: "mysql", x: 9, y: 9 }, { kind: "rabbitmq", x: 9, y: 6 },
+      { kind: "gitlab", x: 3, y: 1 }, { kind: "registry", x: 6, y: 0 }, { kind: "kubernetes", x: 10, y: 2 },
+    ], [[0, 1], [1, 2], [1, 3], [2, 3], [3, 4], [3, 5], [6, 7], [7, 8]]),
   },
   {
     id: "react-static", name: "React SPA", description: "Single container served by Nginx",

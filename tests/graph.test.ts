@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { generateGraphFiles } from "@/generators/graph";
+import { createTracer } from "@/generators/graph/trace";
 import { addNode, canConnect, emptyGraph, graphTemplates, lintGraph, parseGraph, removeNode } from "@/lib/graph";
 import { isSafeArchivePath } from "@/lib/configuration";
 import type { InfraGraph } from "@/types/graph";
@@ -123,5 +124,60 @@ describe("graph generators", () => {
   it("keeps a single-app board at the repository root", () => {
     const paths = generateGraphFiles(graphTemplates.find((t) => t.id === "react-static")!.graph()).map((f) => f.path);
     expect([...paths].sort()).toEqual([".dockerignore", ".env.example", "Dockerfile", "docker-compose.yml"].sort());
+  });
+});
+
+describe("code tracing", () => {
+  const setup = () => {
+    const g = full();
+    const files = generateGraphFiles(g);
+    const tracer = createTracer(g, files);
+    const id = (name: string) => g.nodes.find((n) => n.name === name)!.id;
+    const text = (path: string, lines: number[]) => { const all = files.find((f) => f.path === path)!.content.split("\n"); return lines.map((i) => all[i]); };
+    return { g, files, tracer, id, text };
+  };
+
+  it("maps an app tile to its Dockerfile, Compose service, proxy and CI job", () => {
+    const { tracer, id, text } = setup();
+    const trace = tracer.node(id("web"));
+    const paths = trace.map((t) => t.path);
+    expect(paths).toEqual(expect.arrayContaining(["apps/web/Dockerfile", "docker-compose.yml", "nginx/default.conf", ".github/workflows/ci.yml"]));
+    expect(paths).not.toContain("apps/api/Dockerfile");
+    const compose = text("docker-compose.yml", trace.find((t) => t.path === "docker-compose.yml")!.lines);
+    expect(compose[0]).toBe("  web:");
+    expect(compose.join("\n")).not.toContain("  api:\n    image");
+  });
+
+  it("narrows a connection to the lines it causes", () => {
+    const { tracer, id, text } = setup();
+    const trace = tracer.edge(id("api"), id("db"));
+    expect(trace.map((t) => t.path)).toEqual(["docker-compose.yml"]);
+    expect(text("docker-compose.yml", trace[0].lines)).toEqual([
+      "      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${DB_DB}",
+      "      SPRING_DATASOURCE_USERNAME: ${DB_USER}",
+      "      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}",
+      "      db:",
+      "        condition: service_healthy",
+    ]);
+  });
+
+  it("traces infrastructure tiles to Terraform and Ansible", () => {
+    const { tracer, id, text } = setup();
+    const server = tracer.node(id("server"));
+    const main = server.find((t) => t.path === "infra/terraform/main.tf")!;
+    expect(text(main.path, main.lines).join("\n")).toContain('resource "aws_instance" "server"');
+    expect(text(main.path, main.lines).join("\n")).not.toContain('resource "aws_security_group"');
+    expect(server.some((t) => t.path === "infra/ansible/inventory.ini")).toBe(true);
+    expect(tracer.edge(id("terraform"), id("server")).every((t) => t.path.startsWith("infra/terraform/"))).toBe(true);
+  });
+
+  it("assigns each code line to the most specific tile", () => {
+    const { files, tracer, id } = setup();
+    const lines = files.find((f) => f.path === "docker-compose.yml")!.content.split("\n");
+    const owners = tracer.owners.get("docker-compose.yml")!;
+    expect(owners[lines.indexOf("  web:")]).toBe(id("web"));
+    expect(owners[lines.indexOf("    image: postgres:17-alpine")]).toBe(id("db"));
+    expect(owners[lines.findIndex((l) => l.includes("shop-web:${IMAGE_TAG"))]).toBe(id("registry"));
+    expect(owners[lines.indexOf("services:")]).toBeUndefined();
   });
 });
