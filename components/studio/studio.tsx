@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { catalogList, nodeCatalog, nodeGroups } from "@/config/node-catalog";
+import { catalogList, nodeCatalog, nodeGroups, providerDefaults, type CloudProvider } from "@/config/node-catalog";
 import { buildModel, generateGraphFiles, publicPorts } from "@/generators/graph";
 import { createTracer, type FileTrace } from "@/generators/graph/trace";
+import { isStore } from "@/generators/graph/stores";
 import { downloadBlob, downloadFile } from "@/lib/download-file";
 import { downloadZip } from "@/lib/download-zip";
 import {
@@ -12,7 +13,8 @@ import {
 } from "@/lib/graph";
 import type { GraphNode, InfraGraph, NodeKind } from "@/types/graph";
 import { nodeGlyph, type Glyph } from "./icons";
-import { DND_TYPE, IsoCanvas, type CanvasStat, type Selection } from "./iso-canvas";
+import { boardFromHash, shareUrl } from "@/lib/share";
+import { DND_TYPE, IsoCanvas, type CanvasHandle, type CanvasStat, type Selection } from "./iso-canvas";
 
 interface History { past: InfraGraph[]; present: InfraGraph; future: InfraGraph[] }
 
@@ -53,6 +55,7 @@ export default function Studio() {
   const [picked, setPicked] = useState({ path: "", key: "" });
   const [copied, setCopied] = useState(false);
   const importRef = useRef<HTMLInputElement>(null);
+  const canvasRef = useRef<CanvasHandle>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
 
   const flash = useCallback((text: string, tone: "ok" | "warn" = "ok") => {
@@ -73,15 +76,24 @@ export default function Studio() {
   // Hydrate from local storage after mount so server and client markup match.
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      try {
-        const saved = localStorage.getItem(GRAPH_STORAGE_KEY);
-        if (saved) setHistory({ past: [], present: parseGraph(saved), future: [] });
-      } catch { /* storage unavailable or corrupt: keep the template */ }
+      let shared: InfraGraph | null = null;
+      try { shared = boardFromHash(window.location.hash); }
+      catch (error) { flash(error instanceof Error ? error.message : "This share link could not be opened.", "warn"); }
+      if (shared) {
+        setHistory({ past: [], present: shared, future: [] });
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+        flash(`Opened shared board “${shared.projectName}”.`);
+      } else {
+        try {
+          const saved = localStorage.getItem(GRAPH_STORAGE_KEY);
+          if (saved) setHistory({ past: [], present: parseGraph(saved), future: [] });
+        } catch { /* storage unavailable or corrupt: keep the template */ }
+      }
       setHydrated(true);
       setFitKey((k) => k + 1);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [flash]);
   useEffect(() => {
     if (!hydrated) return;
     try { localStorage.setItem(GRAPH_STORAGE_KEY, JSON.stringify(graph)); } catch { /* ignore */ }
@@ -195,14 +207,24 @@ export default function Studio() {
     catch (error) { flash(error instanceof Error ? error.message : "Import failed.", "warn"); }
     if (importRef.current) importRef.current.value = "";
   }
+  async function copyShareLink() {
+    const url = shareUrl(graph, window.location.origin + window.location.pathname);
+    try { await navigator.clipboard.writeText(url); flash("Share link copied. Anyone with it opens this board; nothing is uploaded."); }
+    catch { window.prompt("Copy this share link:", url); }
+  }
+  async function exportPng() {
+    try { await canvasRef.current?.exportPng(`${graph.projectName}-board.png`); flash("Board image downloaded."); }
+    catch (error) { flash(error instanceof Error ? error.message : "Export failed.", "warn"); }
+  }
+
   async function copy() {
     if (!selectedFile) return;
     try { await navigator.clipboard.writeText(selectedFile.content); setCopied(true); window.setTimeout(() => setCopied(false), 1400); }
     catch { flash("Clipboard is not available here.", "warn"); }
   }
 
-  const runtimeCount = graph.nodes.filter((n) => ["app", "postgres", "redis", "nginx"].includes(n.kind)).length;
-  const pipeline = [model.actions && "Actions", model.jenkins && "Jenkins"].filter(Boolean).join(" + ") || "—";
+  const runtimeCount = graph.nodes.filter((n) => n.kind === "app" || n.kind === "nginx" || isStore(n.kind)).length;
+  const pipeline = [model.actions && "Actions", model.jenkins && "Jenkins", model.gitlab && "GitLab"].filter(Boolean).join(" + ") || "—";
   const ports = model.apps.length || model.proxies.length ? publicPorts(model).filter((p) => p !== 22) : [];
   const stats: CanvasStat[] = [
     { label: "Services", value: String(runtimeCount), icon: <Ico d="M4 7l8-4 8 4-8 4-8-4Zm0 5 8 4 8-4M4 17l8 4 8-4"/> },
@@ -228,6 +250,12 @@ export default function Studio() {
       <div className="studio-actions">
         <button type="button" className="ghost" onClick={undo} disabled={!history.past.length} title="Undo (Ctrl+Z)" aria-label="Undo"><Ico d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></button>
         <button type="button" className="ghost" onClick={redo} disabled={!history.future.length} title="Redo (Ctrl+Shift+Z)" aria-label="Redo"><Ico d="m15 14 5-5-5-5M20 9H10a6 6 0 0 0 0 12h3"/></button>
+        <button type="button" className="ghost" onClick={() => void copyShareLink()} disabled={!graph.nodes.length} title="Copy a link that opens this exact board">
+          <Ico d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/> Share
+        </button>
+        <button type="button" className="ghost" onClick={() => void exportPng()} disabled={!graph.nodes.length} title="Download the board as an image">
+          <Ico d="M4 5h16v14H4zM4 15l4-4 4 4 3-3 5 5M15 9h.01"/> PNG
+        </button>
         <button type="button" className="ghost" onClick={() => importRef.current?.click()}>Import</button>
         <input ref={importRef} hidden type="file" accept="application/json,.json" onChange={(e) => void importJson(e.target.files?.[0])}/>
         <button type="button" className="ghost" onClick={() => downloadBlob(new Blob([JSON.stringify(graph, null, 2)], { type: "application/json" }), `${graph.projectName}.board.json`)}>Export</button>
@@ -259,7 +287,7 @@ export default function Studio() {
         <IsoCanvas graph={graph} selection={selection} stats={stats} fitKey={fitKey}
           onSelect={select} onMoveStart={checkpoint}
           onMove={(id, x, y) => replace((g) => updateNode(g, id, { x, y }))}
-          onConnect={connect} onDropKind={add}/>
+          onConnect={connect} onDropKind={add} onNotice={(text) => flash(text, "warn")} handleRef={canvasRef}/>
       </section>
 
       <aside className="studio-inspector" aria-label="Inspector">
@@ -278,7 +306,7 @@ export default function Studio() {
       <header>
         <div><p className="studio-kicker">Generated output</p><h2>{files.length ? `${files.length} files from your board` : "Add components to generate files"}</h2></div>
         <div className="file-chips">
-          {[["Docker", files.some((f) => f.path.endsWith("Dockerfile"))], ["Compose", files.some((f) => f.path === "docker-compose.yml")], ["GitHub Actions", !!model.actions], ["Jenkins", !!model.jenkins], ["Terraform", !!model.terraform], ["Ansible", !!model.ansible]]
+          {[["Docker", files.some((f) => f.path.endsWith("Dockerfile"))], ["Compose", files.some((f) => f.path === "docker-compose.yml")], ["GitHub Actions", !!model.actions], ["Jenkins", !!model.jenkins], ["GitLab CI", !!model.gitlab], ["Kubernetes", !!model.cluster], ["Terraform", !!model.terraform], ["Ansible", !!model.ansible]]
             .map(([label, on]) => <span key={String(label)} data-on={on}>{label}</span>)}
         </div>
       </header>
@@ -351,11 +379,12 @@ function NodeInspector({ node, graph, onChange, onRename, onSelect, onRemove, co
       <input value={name} spellCheck={false} onChange={(e) => setName(e.target.value.toLowerCase())} onBlur={() => { onRename(name); setName(serviceName(name)); }}
         onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}/>
     </Field>
-    {visible.map((field) => <Field key={field.key} label={field.label}>
+    {visible.map((field) => <Field key={`${field.key}-${field.label}`} label={field.label}>
       {field.type === "select"
         ? <select value={node.props[field.key] ?? ""} onChange={(e) => {
           const props = { ...node.props, [field.key]: e.target.value };
           if (node.kind === "app" && field.key === "framework") props.port = e.target.value === "nextjs" ? "3000" : "8080";
+          if (node.kind === "server" && field.key === "provider" && e.target.value in providerDefaults) Object.assign(props, providerDefaults[e.target.value as CloudProvider]);
           onChange({ props }, true);
         }}>{field.options!.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}</select>
         : <input type={field.type === "number" ? "number" : "text"} min={field.type === "number" ? 1 : undefined} max={field.type === "number" ? 65535 : undefined}

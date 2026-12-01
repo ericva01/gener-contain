@@ -1,5 +1,13 @@
 import type { NodeKind } from "@/types/graph";
 
+/** Region and size defaults applied when a Cloud VM switches provider. */
+export const providerDefaults = {
+  aws: { region: "us-east-1", instanceType: "t3.small" },
+  digitalocean: { region: "nyc3", instanceType: "s-1vcpu-2gb" },
+  gcp: { region: "us-central1-a", instanceType: "e2-small" },
+} as const;
+export type CloudProvider = keyof typeof providerDefaults;
+
 export type NodeShape = "laptop" | "box" | "cylinder" | "tower" | "pipe" | "stack";
 export type NodeGroup = "Traffic" | "Services" | "Data" | "Delivery" | "Infrastructure";
 
@@ -72,6 +80,32 @@ export const nodeCatalog: Record<NodeKind, NodeSpec> = {
       { key: "port", label: "Host port", type: "number" },
     ],
   },
+  mysql: {
+    kind: "mysql", label: "MySQL", group: "Data", description: "Relational database with a volume", shape: "cylinder", color: "#3e7ea6",
+    defaultName: "mysql", defaults: { version: "8.4", port: "3306", database: "app_db" },
+    fields: [
+      { key: "version", label: "Version", type: "select", options: ["8.0", "8.4", "9"].map((v) => ({ value: v, label: v })) },
+      { key: "database", label: "Database name", type: "text" },
+      { key: "port", label: "Host port", type: "number" },
+    ],
+  },
+  mongodb: {
+    kind: "mongodb", label: "MongoDB", group: "Data", description: "Document database with a volume", shape: "cylinder", color: "#3f9a4f",
+    defaultName: "mongo", defaults: { version: "8", port: "27017", database: "app_db" },
+    fields: [
+      { key: "version", label: "Version", type: "select", options: ["7", "8"].map((v) => ({ value: v, label: v })) },
+      { key: "database", label: "Database name", type: "text" },
+      { key: "port", label: "Host port", type: "number" },
+    ],
+  },
+  rabbitmq: {
+    kind: "rabbitmq", label: "RabbitMQ", group: "Data", description: "Message broker with management UI", shape: "cylinder", color: "#e8722a",
+    defaultName: "queue", defaults: { version: "4", port: "5672" },
+    fields: [
+      { key: "version", label: "Version", type: "select", options: ["3", "4"].map((v) => ({ value: v, label: v })) },
+      { key: "port", label: "Host port", type: "number" },
+    ],
+  },
   github: {
     kind: "github", label: "GitHub repo", group: "Delivery", description: "Source of every build", shape: "stack", color: "#3b3f46",
     defaultName: "repo", defaults: { repository: "your-org/your-repo", branch: "main" }, max: 1,
@@ -93,6 +127,14 @@ export const nodeCatalog: Record<NodeKind, NodeSpec> = {
       { key: "credentials", label: "Registry credentials ID", type: "text" },
     ],
   },
+  gitlab: {
+    kind: "gitlab", label: "GitLab CI", group: "Delivery", description: ".gitlab-ci.yml: test, push, deploy", shape: "pipe", color: "#e2432a",
+    defaultName: "gitlab", defaults: { branch: "main", image: "docker:27" }, max: 1,
+    fields: [
+      { key: "branch", label: "Release branch", type: "text" },
+      { key: "image", label: "Docker image for jobs", type: "text" },
+    ],
+  },
   registry: {
     kind: "registry", label: "Docker Hub", group: "Delivery", description: "Image registry for releases", shape: "cylinder", color: "#2496ed",
     defaultName: "registry", defaults: { namespace: "your-dockerhub-user", host: "docker.io" }, max: 1,
@@ -102,16 +144,29 @@ export const nodeCatalog: Record<NodeKind, NodeSpec> = {
     ],
   },
   server: {
-    kind: "server", label: "Cloud VM", group: "Infrastructure", description: "Ubuntu host running Docker Compose", shape: "tower", color: "#7a6fb0",
-    defaultName: "server", defaults: { instanceType: "t3.small", region: "us-east-1", user: "ubuntu" },
+    kind: "server", label: "Cloud VM", group: "Infrastructure", description: "Ubuntu host on AWS, DigitalOcean or GCP", shape: "tower", color: "#7a6fb0",
+    defaultName: "server", defaults: { provider: "aws", ...providerDefaults.aws, user: "ubuntu" },
     fields: [
-      { key: "instanceType", label: "Instance type", type: "select", options: ["t3.micro", "t3.small", "t3.medium", "t3.large"].map((v) => ({ value: v, label: v })) },
-      { key: "region", label: "AWS region", type: "text" },
+      { key: "provider", label: "Provider", type: "select", options: [{ value: "aws", label: "AWS" }, { value: "digitalocean", label: "DigitalOcean" }, { value: "gcp", label: "Google Cloud" }] },
+      { key: "instanceType", label: "Instance type", type: "select", options: ["t3.micro", "t3.small", "t3.medium", "t3.large"].map((v) => ({ value: v, label: v })), when: { key: "provider", value: "aws" } },
+      { key: "instanceType", label: "Droplet size", type: "select", options: ["s-1vcpu-1gb", "s-1vcpu-2gb", "s-2vcpu-4gb", "s-4vcpu-8gb"].map((v) => ({ value: v, label: v })), when: { key: "provider", value: "digitalocean" } },
+      { key: "instanceType", label: "Machine type", type: "select", options: ["e2-micro", "e2-small", "e2-medium", "e2-standard-2"].map((v) => ({ value: v, label: v })), when: { key: "provider", value: "gcp" } },
+      { key: "region", label: "Region / zone", type: "text" },
       { key: "user", label: "SSH user", type: "text" },
     ],
   },
+  kubernetes: {
+    kind: "kubernetes", label: "Kubernetes", group: "Infrastructure", description: "Cluster running every service as manifests", shape: "box", color: "#326ce5",
+    defaultName: "cluster", defaults: { namespace: "", replicas: "2", ingressClass: "nginx", storageClass: "" }, max: 1,
+    fields: [
+      { key: "namespace", label: "Namespace (default: project)", type: "text" },
+      { key: "replicas", label: "App replicas", type: "number" },
+      { key: "ingressClass", label: "Ingress class", type: "text" },
+      { key: "storageClass", label: "Storage class (optional)", type: "text" },
+    ],
+  },
   terraform: {
-    kind: "terraform", label: "Terraform", group: "Infrastructure", description: "Provision VMs and firewalls on AWS", shape: "stack", color: "#7b42bc",
+    kind: "terraform", label: "Terraform", group: "Infrastructure", description: "Provision VMs and firewalls", shape: "stack", color: "#7b42bc",
     defaultName: "terraform", defaults: { version: "1.9" }, max: 1,
     fields: [{ key: "version", label: "Min. Terraform", type: "text" }],
   },

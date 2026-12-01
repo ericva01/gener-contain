@@ -1,6 +1,7 @@
 import type { GeneratedFile } from "@/types/generator";
 import type { GraphNode, InfraGraph } from "@/types/graph";
 import { nginxConfPath } from "./compose";
+import { K8S_DIR } from "./kubernetes";
 import { buildModel, envKey, imageRef, type StackModel } from "./model";
 
 /** Zero-based line numbers in one generated file. */
@@ -47,8 +48,8 @@ class Collector {
   }
 }
 
-const COMPOSE = "docker-compose.yml", ENV = ".env.example", CI = ".github/workflows/ci.yml", JENKINS = "Jenkinsfile";
-const TF = "infra/terraform/", ANSIBLE = "infra/ansible/";
+const COMPOSE = "docker-compose.yml", ENV = ".env.example", CI = ".github/workflows/ci.yml", JENKINS = "Jenkinsfile", GITLAB = ".gitlab-ci.yml";
+const TF = "infra/terraform/", ANSIBLE = "infra/ansible/", K8S = `${K8S_DIR}/`;
 
 function traceNode(model: StackModel, node: GraphNode, c: Collector) {
   const n = esc(node.name), K = esc(envKey(node.name));
@@ -59,6 +60,8 @@ function traceNode(model: StackModel, node: GraphNode, c: Collector) {
       const app = model.apps.find((a) => a.node.id === node.id);
       if (!app) return;
       const at = (p: string) => (app.dir === "." ? p : `${app.dir}/${p}`);
+      const image = esc(imageRef(model, app));
+      const rollout = new RegExp(`deployment/${n} `);
       c.all(at("Dockerfile")); c.all(at(".dockerignore"));
       c.blocks(COMPOSE, service); c.blocks(COMPOSE, dependency); c.lines(COMPOSE, new RegExp(`http://${n}:`));
       c.lines(ENV, new RegExp(`^${K}_PORT=`));
@@ -68,46 +71,67 @@ function traceNode(model: StackModel, node: GraphNode, c: Collector) {
         c.blocks(conf, new RegExp(`^upstream ${id} \\{`));
         c.blocks(conf, /^ {2}location /, (b) => b.includes(`http://${node.name.replace(/-/g, "_")}`));
       }
-      c.blocks(CI, new RegExp(`^ {2}test-${n}:$`)); c.blocks(CI, new RegExp(`^ {10}- service: ${n}$`));
-      c.blocks(JENKINS, new RegExp(`stage\\('${n}'\\)`)); c.lines(JENKINS, new RegExp(`${esc(imageRef(model, app))}:`));
+      c.blocks(CI, new RegExp(`^ {2}test-${n}:$`)); c.blocks(CI, new RegExp(`^ {10}- service: ${n}$`)); c.lines(CI, rollout);
+      c.blocks(JENKINS, new RegExp(`stage\\('${n}'\\)`)); c.lines(JENKINS, new RegExp(`${image}:|deployment/${n} `));
+      c.blocks(GITLAB, new RegExp(`^test:${n}:$`)); c.lines(GITLAB, new RegExp(`${image}:|deployment/${n} `));
+      c.all(`${K8S}${node.name}.yaml`);
+      c.lines(`${K8S}ingress.yaml`, new RegExp(`^ +name: ${n}$`));
+      c.blocks(`${K8S}kustomization.yaml`, new RegExp(`^ {2}- name: ${image}$`));
       return;
     }
     case "postgres":
+    case "mysql":
+    case "mongodb":
     case "redis":
+    case "rabbitmq": {
+      const uses = new RegExp(`(@|//)${n}:|_HOST: ${n}$|\\$[({]${K}_[A-Z_]+[)}]|key: ${K}_`);
       c.blocks(COMPOSE, service); c.blocks(COMPOSE, dependency);
-      c.lines(COMPOSE, new RegExp(`(@|//)${n}:|_HOST: ${n}$|^ {2}${n}-data:$|\\$\\{${K}_(USER|PASSWORD|DB)\\}`));
+      c.lines(COMPOSE, new RegExp(`${uses.source}|^ {2}${n}-data:$`));
       c.lines(ENV, new RegExp(`^${K}_|^# ${n} \\(`));
+      c.all(`${K8S}${node.name}.yaml`);
+      c.lines(`${K8S}secrets.env.example`, new RegExp(`^${K}_`));
+      for (const app of model.apps) c.blocks(`${K8S}${app.name}.yaml`, /^ {12}- name: /, (b) => uses.test(b));
       return;
+    }
     case "nginx":
       c.all(nginxConfPath(model, node.name)); c.blocks(COMPOSE, service); c.lines(ENV, new RegExp(`^${K}_PORT=`));
-      c.blocks(`${TF}main.tf`, /^ {2}ingress \{/, (b) => /"HTTPS?"/.test(b));
+      c.blocks(`${TF}main.tf`, /^ {2}(ingress|inbound_rule) \{/, (b) => /"HTTPS?"|"80"|"443"/.test(b));
+      c.lines(`${K8S}ingress.yaml`, /^# Replaces the Nginx tile/);
       return;
     case "user":
       for (const { node: proxy } of model.proxies) c.lines(nginxConfPath(model, proxy.name), /^\s*server_name /);
       c.lines(COMPOSE, /^\s+- "\$\{[A-Z0-9_]+_PORT:-\d+\}:\d+"$/);
-      c.blocks(`${TF}main.tf`, /^ {2}ingress \{/, (b) => !b.includes('"SSH"'));
+      c.blocks(`${TF}main.tf`, /^ {2}(ingress|inbound_rule) \{/, (b) => !/"SSH"|"22"/.test(b));
+      c.blocks(`${TF}main.tf`, /^resource "google_compute_firewall" "web"/);
+      c.all(`${K8S}ingress.yaml`);
       return;
     case "github":
       c.blocks(CI, /^on:$/); c.lines(JENKINS, /checkout scm|when \{ branch/);
       return;
     case "actions": c.all(CI); return;
     case "jenkins": c.all(JENKINS); return;
+    case "gitlab": c.all(GITLAB); return;
     case "registry": {
       const ns = esc(`${(node.props.namespace || "").trim()}/`);
       c.lines(COMPOSE, new RegExp(`^ {4}image: .*${ns}`)); c.lines(ENV, /^IMAGE_TAG=/);
-      c.blocks(CI, /^ {2}images:$/); c.blocks(JENKINS, /stage\('Images'\)/);
+      c.blocks(CI, /^ {2}images:$/); c.blocks(JENKINS, /stage\('Images'\)/); c.blocks(GITLAB, /^images:$/);
+      c.blocks(`${K8S}kustomization.yaml`, /^images:$/);
       return;
     }
     case "server": {
       const id = esc(node.name.replace(/-/g, "_"));
-      c.blocks(`${TF}main.tf`, new RegExp(`^resource "aws_(instance|eip)" "${id}"`));
+      c.blocks(`${TF}main.tf`, new RegExp(`^resource "(aws_instance|aws_eip|digitalocean_droplet|google_compute_instance)" "${id}"`));
       c.blocks(`${TF}variables.tf`, new RegExp(`^variable "${id}_instance_type"`));
       c.blocks(`${TF}outputs.tf`, new RegExp(`^output "${id}_public_ip"`));
       c.lines(`${TF}outputs.tf`, new RegExp(`^\\s+${n} ansible_host=`));
       c.lines(`${ANSIBLE}inventory.ini`, new RegExp(`^${n} ansible_host=`));
-      c.blocks(CI, /^ {2}deploy:$/); c.blocks(JENKINS, /stage\('Deploy'\)/);
+      c.blocks(CI, /^ {2}deploy:$/); c.blocks(JENKINS, /stage\('Deploy'\)/); c.blocks(GITLAB, /^deploy:vm:$/);
       return;
     }
+    case "kubernetes":
+      c.allUnder(K8S);
+      c.blocks(CI, /^ {2}deploy-kubernetes:$/); c.blocks(JENKINS, /stage\('Deploy to Kubernetes'\)/); c.blocks(GITLAB, /^deploy:kubernetes:$/);
+      return;
     case "terraform": c.allUnder(TF); return;
     case "ansible": c.allUnder(ANSIBLE); return;
   }

@@ -1,5 +1,6 @@
 import type { GeneratedFile } from "@/types/generator";
 import { appEnv, envKey, hostPort, imageRef, type StackModel } from "./model";
+import { storeSpecs, type StoreKind } from "./stores";
 
 const indent = (lines: string[], spaces: number) => lines.flatMap((l) => l.split("\n")).map((l) => `${" ".repeat(spaces)}${l}`).join("\n");
 
@@ -20,8 +21,7 @@ export function generateGraphCompose(model: StackModel): GeneratedFile {
     const env = appEnv(app);
     if (env.length) lines.push("  environment:", indent(env, 4));
     const deps = [
-      ...app.databases.map((d) => [d.name, "service_healthy"]),
-      ...app.caches.map((c) => [c.name, "service_healthy"]),
+      ...app.stores.map((d) => [d.name, "service_healthy"]),
       ...app.calls.map((c) => [c.name, "service_started"]),
     ];
     if (deps.length) lines.push("  depends_on:", ...deps.flatMap(([n, c]) => [`    ${n}:`, `      condition: ${c}`]));
@@ -37,22 +37,17 @@ export function generateGraphCompose(model: StackModel): GeneratedFile {
     blocks.push(indent(lines, 2));
   }
 
-  for (const db of model.databases) {
-    const k = envKey(db.name);
-    volumes.push(`${db.name}-data:`);
-    blocks.push(indent([`${db.name}:`, `  image: postgres:${db.props.version || "17"}-alpine`, "  restart: unless-stopped", "  ports:", `    - "127.0.0.1:\${${k}_PORT:-${hostPort(db, 5432)}}:5432"`,
-      "  environment:", `    POSTGRES_DB: \${${k}_DB}`, `    POSTGRES_USER: \${${k}_USER}`, `    POSTGRES_PASSWORD: \${${k}_PASSWORD}`,
-      "  volumes:", `    - ${db.name}-data:/var/lib/postgresql/data`,
-      "  healthcheck:", `    test: ["CMD-SHELL", "pg_isready -U \${${k}_USER} -d \${${k}_DB}"]`, "    interval: 10s", "    timeout: 5s", "    retries: 5",
-      "  networks: [backend]"], 2));
-  }
-
-  for (const cache of model.caches) {
-    volumes.push(`${cache.name}-data:`);
-    blocks.push(indent([`${cache.name}:`, `  image: redis:${cache.props.version || "8"}-alpine`, "  restart: unless-stopped", "  command: [\"redis-server\", \"--appendonly\", \"yes\"]",
-      "  ports:", `    - "127.0.0.1:\${${envKey(cache.name)}_PORT:-${hostPort(cache, 6379)}}:6379"`,
-      "  volumes:", `    - ${cache.name}-data:/data`,
-      "  healthcheck:", "    test: [\"CMD\", \"redis-cli\", \"ping\"]", "    interval: 10s", "    timeout: 3s", "    retries: 5",
+  for (const store of model.stores) {
+    const spec = storeSpecs[store.kind as StoreKind], k = envKey(store.name);
+    volumes.push(`${store.name}-data:`);
+    const env = spec.serviceEnv(store);
+    const ports = [`    - "127.0.0.1:\${${k}_PORT:-${hostPort(store, spec.port)}}:${spec.port}"`, ...(spec.extraPorts ?? []).map((p) => `    - "127.0.0.1:${p}:${p}"`)];
+    blocks.push(indent([`${store.name}:`, `  image: ${spec.image(store.props.version || spec.defaultVersion)}`, "  restart: unless-stopped",
+      ...(spec.command ? [`  command: [${spec.command.map((c) => `"${c}"`).join(", ")}]`] : []),
+      "  ports:", ...ports,
+      ...(env.length ? ["  environment:", ...env.map(([key, value]) => `    ${key}: ${value}`)] : []),
+      "  volumes:", `    - ${store.name}-data:${spec.dataPath}`,
+      "  healthcheck:", `    test: ${spec.healthcheck(store)}`, "    interval: 10s", "    timeout: 5s", "    retries: 5",
       "  networks: [backend]"], 2));
   }
 
@@ -74,11 +69,10 @@ export function generateGraphEnv(model: StackModel): GeneratedFile {
   if (model.registry) lines.push("IMAGE_TAG=latest");
   for (const app of model.apps) if (app.published) lines.push(`${envKey(app.name)}_PORT=${app.port}`);
   for (const { node } of model.proxies) lines.push(`${envKey(node.name)}_PORT=${hostPort(node, 80)}`);
-  for (const db of model.databases) {
-    const k = envKey(db.name);
-    lines.push("", `# ${db.name} (PostgreSQL)`, `${k}_PORT=${hostPort(db, 5432)}`, `${k}_DB=${db.props.database || "app_db"}`, `${k}_USER=postgres`, `${k}_PASSWORD=change-me`);
+  for (const store of model.stores) {
+    const spec = storeSpecs[store.kind as StoreKind];
+    lines.push("", `# ${store.name} (${spec.label})`, `${envKey(store.name)}_PORT=${hostPort(store, spec.port)}`, ...spec.example(store).map(([k, v]) => `${k}=${v}`));
   }
-  for (const cache of model.caches) lines.push("", `# ${cache.name} (Redis)`, `${envKey(cache.name)}_PORT=${hostPort(cache, 6379)}`);
   return { path: ".env.example", language: "dotenv", content: `${lines.join("\n")}\n` };
 }
 

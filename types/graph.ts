@@ -2,13 +2,18 @@ export type NodeKind =
   | "user"
   | "app"
   | "postgres"
+  | "mysql"
+  | "mongodb"
   | "redis"
+  | "rabbitmq"
   | "nginx"
   | "github"
   | "actions"
   | "jenkins"
+  | "gitlab"
   | "registry"
   | "server"
+  | "kubernetes"
   | "terraform"
   | "ansible";
 
