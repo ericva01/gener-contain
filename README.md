@@ -6,7 +6,10 @@ ConfigCraft is an open-source, browser-only generator for production-ready DevOp
 
 ## Features
 
-- **Visual builder**: drag components onto an isometric board, connect them, and watch the files regenerate live (undo/redo, templates, board import/export, animated request/response/delivery flow)
+- **Visual builder**: drag components onto an isometric board, connect them, and watch the files regenerate live (undo/redo, templates, board import/export, live traffic animation)
+- **Tile ↔ code tracing**: select a tile or connection to highlight the exact lines it generates; click a line to find its tile
+- **Request replay**: step one request through the stack with DNS / connect / server / download timings
+- **Share links and PNG export**: the board travels in the URL fragment (never uploaded) and exports as an image
 - Versioned, strongly typed configuration with runtime validation, presets, JSON import/export, and local persistence
 - A line-by-line view of the latest configuration change
 - Next.js, React (Vite), and Spring Boot (Gradle or Maven) production Docker images
@@ -22,8 +25,10 @@ ConfigCraft is an open-source, browser-only generator for production-ready DevOp
 | Environment | `.env.example` |
 | Proxy and CI | `nginx/default.conf`, `.github/workflows/ci.yml` |
 | Kubernetes | Namespace, app Deployment/Service, ConfigMap, Secret template, optional PostgreSQL/PVC |
-| Pipelines (visual builder) | `.github/workflows/ci.yml` (test, build & push images, SSH deploy), `Jenkinsfile` |
-| Infrastructure (visual builder) | `infra/terraform/*.tf` (AWS VM, Elastic IP, firewall from published ports), `infra/ansible/*` (Docker install + Compose rollout) |
+| Data (visual builder) | PostgreSQL, MySQL, MongoDB, Redis and RabbitMQ services with health checks, volumes and app connection variables |
+| Pipelines (visual builder) | `.github/workflows/ci.yml`, `Jenkinsfile`, `.gitlab-ci.yml`: test, build & push images, deploy to a VM over SSH or to Kubernetes |
+| Kubernetes (visual builder) | `k8s/`: namespace, Deployments, Services, StatefulSets, Ingress, secret template, kustomization |
+| Infrastructure (visual builder) | `infra/terraform/*.tf` for AWS, DigitalOcean or Google Cloud (server, firewall, public IP), `infra/ansible/*` (Docker install + Compose rollout) |
 
 ### How connections become config
 
@@ -31,9 +36,10 @@ ConfigCraft is an open-source, browser-only generator for production-ready DevOp
 | --- | --- |
 | You → Nginx / App | Service is published on the host and its port opened in Terraform |
 | Nginx → App | Reverse-proxy upstream; the app is only exposed inside the Compose network |
-| App → PostgreSQL / Redis / App | Connection env vars and `depends_on` with health conditions |
+| App → PostgreSQL / MySQL / MongoDB / Redis / RabbitMQ / App | Connection env vars and `depends_on` with health conditions |
 | GitHub repo → Actions / Jenkins | Pipeline triggers on the repo branch |
 | CI → Docker Hub → Cloud VM | Images are pushed, then pulled and rolled out over SSH |
+| CI / Docker Hub → Kubernetes | `kubectl apply -k k8s/`, image set to the commit tag, rollout status |
 | Terraform / Ansible → Cloud VM | VM is provisioned / configured and the stack started |
 
 Next.js containers require `output: "standalone"` in `next.config.ts`. Spring Boot builds use the checked-in Gradle or Maven wrapper.

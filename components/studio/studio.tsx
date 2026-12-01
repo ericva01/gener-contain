@@ -13,10 +13,11 @@ import {
 } from "@/lib/graph";
 import type { GraphNode, InfraGraph, NodeKind } from "@/types/graph";
 import { nodeGlyph, type Glyph } from "./icons";
+import * as history from "@/lib/history";
+import type { History } from "@/lib/history";
 import { boardFromHash, shareUrl } from "@/lib/share";
 import { DND_TYPE, IsoCanvas, type CanvasHandle, type CanvasStat, type Selection } from "./iso-canvas";
 
-interface History { past: InfraGraph[]; present: InfraGraph; future: InfraGraph[] }
 
 const initialGraph = () => graphTemplates[0].graph();
 
@@ -45,8 +46,8 @@ const edgeStory: Partial<Record<`${NodeKind}>${NodeKind}`, (a: GraphNode, b: Gra
 };
 
 export default function Studio() {
-  const [history, setHistory] = useState<History>(() => ({ past: [], present: initialGraph(), future: [] }));
-  const graph = history.present;
+  const [hist, setHistory] = useState<History<InfraGraph>>(() => history.createHistory(initialGraph()));
+  const graph = hist.present;
   const [selection, setSelection] = useState<Selection>(null);
   const [fitKey, setFitKey] = useState(0);
   const [hydrated, setHydrated] = useState(false);
@@ -64,14 +65,11 @@ export default function Studio() {
     noticeTimer.current = window.setTimeout(() => setNotice(null), 2800);
   }, []);
 
-  const commit = useCallback((next: InfraGraph | ((g: InfraGraph) => InfraGraph)) => setHistory((h) => {
-    const value = typeof next === "function" ? next(h.present) : next;
-    return value === h.present ? h : { past: [...h.past.slice(-60), h.present], present: value, future: [] };
-  }), []);
-  const replace = useCallback((next: (g: InfraGraph) => InfraGraph) => setHistory((h) => ({ ...h, present: next(h.present) })), []);
-  const checkpoint = useCallback(() => setHistory((h) => ({ past: [...h.past.slice(-60), h.present], present: h.present, future: [] })), []);
-  const undo = useCallback(() => setHistory((h) => h.past.length ? { past: h.past.slice(0, -1), present: h.past[h.past.length - 1], future: [h.present, ...h.future] } : h), []);
-  const redo = useCallback(() => setHistory((h) => h.future.length ? { past: [...h.past, h.present], present: h.future[0], future: h.future.slice(1) } : h), []);
+  const commit = useCallback((next: InfraGraph | ((g: InfraGraph) => InfraGraph)) => setHistory((h) => history.commit(h, next)), []);
+  const replace = useCallback((next: (g: InfraGraph) => InfraGraph) => setHistory((h) => history.replace(h, next)), []);
+  const checkpoint = useCallback(() => setHistory(history.checkpoint), []);
+  const undo = useCallback(() => setHistory(history.undo), []);
+  const redo = useCallback(() => setHistory(history.redo), []);
 
   // Hydrate from local storage after mount so server and client markup match.
   useEffect(() => {
@@ -80,13 +78,13 @@ export default function Studio() {
       try { shared = boardFromHash(window.location.hash); }
       catch (error) { flash(error instanceof Error ? error.message : "This share link could not be opened.", "warn"); }
       if (shared) {
-        setHistory({ past: [], present: shared, future: [] });
+        setHistory(history.createHistory(shared));
         window.history.replaceState(null, "", window.location.pathname + window.location.search);
         flash(`Opened shared board “${shared.projectName}”.`);
       } else {
         try {
           const saved = localStorage.getItem(GRAPH_STORAGE_KEY);
-          if (saved) setHistory({ past: [], present: parseGraph(saved), future: [] });
+          if (saved) setHistory(history.createHistory(parseGraph(saved)));
         } catch { /* storage unavailable or corrupt: keep the template */ }
       }
       setHydrated(true);
@@ -248,8 +246,8 @@ export default function Studio() {
         {graphTemplates.map((t) => <button key={t.id} type="button" onClick={() => loadTemplate(t.id)} title={t.description}>{t.name}</button>)}
       </div>
       <div className="studio-actions">
-        <button type="button" className="ghost" onClick={undo} disabled={!history.past.length} title="Undo (Ctrl+Z)" aria-label="Undo"><Ico d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></button>
-        <button type="button" className="ghost" onClick={redo} disabled={!history.future.length} title="Redo (Ctrl+Shift+Z)" aria-label="Redo"><Ico d="m15 14 5-5-5-5M20 9H10a6 6 0 0 0 0 12h3"/></button>
+        <button type="button" className="ghost" onClick={undo} disabled={!hist.past.length} title="Undo (Ctrl+Z)" aria-label="Undo"><Ico d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></button>
+        <button type="button" className="ghost" onClick={redo} disabled={!hist.future.length} title="Redo (Ctrl+Shift+Z)" aria-label="Redo"><Ico d="m15 14 5-5-5-5M20 9H10a6 6 0 0 0 0 12h3"/></button>
         <button type="button" className="ghost" onClick={() => void copyShareLink()} disabled={!graph.nodes.length} title="Copy a link that opens this exact board">
           <Ico d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/> Share
         </button>

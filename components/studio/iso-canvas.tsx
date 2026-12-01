@@ -230,7 +230,8 @@ export function IsoCanvas({ graph, selection, stats, fitKey, onSelect, onMoveSta
   }, [autoPlay, paused, player, startReplay, autoTick]);
 
   function togglePause() {
-    if (player && player.mode !== "done") { setPlayer({ ...player, mode: player.mode === "paused" ? "play" : "paused" }); return; }
+    if (player?.mode === "done") { startReplay(); return; }
+    if (player) { setPlayer({ ...player, mode: player.mode === "paused" ? "play" : "paused" }); return; }
     const svg = svgRef.current;
     if (!svg) return;
     if (paused) svg.unpauseAnimations(); else svg.pauseAnimations();
