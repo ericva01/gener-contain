@@ -4,6 +4,7 @@ import "./globals.css";
 import "./site.css";
 import "./landing.css";
 import "./features.css";
+import "./studio.css";
 
 export const metadata: Metadata = {
   title: "ConfigCraft - Production DevOps configuration generator",
