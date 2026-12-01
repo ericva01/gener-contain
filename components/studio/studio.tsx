@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { catalogList, nodeCatalog, nodeGroups } from "@/config/node-catalog";
 import { buildModel, generateGraphFiles, publicPorts } from "@/generators/graph";
+import { createTracer, type FileTrace } from "@/generators/graph/trace";
 import { downloadBlob, downloadFile } from "@/lib/download-file";
 import { downloadZip } from "@/lib/download-zip";
 import {
@@ -48,7 +49,8 @@ export default function Studio() {
   const [fitKey, setFitKey] = useState(0);
   const [hydrated, setHydrated] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: "ok" | "warn" } | null>(null);
-  const [activePath, setActivePath] = useState("");
+  /** The file the user last opened, and the selection it was opened under. */
+  const [picked, setPicked] = useState({ path: "", key: "" });
   const [copied, setCopied] = useState(false);
   const importRef = useRef<HTMLInputElement>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
@@ -88,9 +90,51 @@ export default function Studio() {
   const files = useMemo(() => generateGraphFiles(graph), [graph]);
   const warnings = useMemo(() => lintGraph(graph), [graph]);
   const model = useMemo(() => buildModel(graph), [graph]);
+  const tracer = useMemo(() => createTracer(graph, files), [graph, files]);
+  const traceFor = useCallback((sel: Selection): FileTrace[] => {
+    if (!sel) return [];
+    if (sel.type === "node") return tracer.node(sel.id);
+    const edge = graph.edges.find((e) => e.id === sel.id);
+    return edge ? tracer.edge(edge.from, edge.to) : [];
+  }, [graph.edges, tracer]);
+  const trace = useMemo(() => traceFor(selection), [selection, traceFor]);
+  const hitsByPath = useMemo(() => new Map(trace.map((t) => [t.path, new Set(t.lines)])), [trace]);
+  // Show the file the user picked, unless the current selection generated nothing in it:
+  // then jump to the first file the selection did generate.
+  const selectionKey = selection ? `${selection.type}:${selection.id}` : "";
+  const activePath = picked.key === selectionKey || !trace.length || hitsByPath.has(picked.path) ? picked.path : trace[0].path;
+  const setActivePath = (path: string) => setPicked({ path, key: selectionKey });
   const selectedFile = files.find((file) => file.path === activePath) ?? files[0];
+  const selectedHits = selectedFile ? hitsByPath.get(selectedFile.path) : undefined;
   const selectedNode = selection?.type === "node" ? graph.nodes.find((n) => n.id === selection.id) : undefined;
   const selectedEdge = selection?.type === "edge" ? graph.edges.find((e) => e.id === selection.id) : undefined;
+  const codeRef = useRef<HTMLPreElement>(null);
+  const filesRef = useRef<HTMLElement>(null);
+
+  const select = setSelection;
+
+  // Keep the first highlighted line in view inside the code pane (never scrolls the page).
+  const firstHit = selectedHits ? Math.min(...selectedHits) : -1;
+  useEffect(() => {
+    const pre = codeRef.current;
+    if (!pre) return;
+    if (firstHit < 0) return;
+    const line = pre.querySelector<HTMLElement>(`[data-line="${firstHit}"]`);
+    if (line) pre.scrollTo({ top: Math.max(line.offsetTop - 48, 0), behavior: "smooth" });
+  }, [firstHit, selectedFile?.path, selection]);
+
+  function openFile(path: string) {
+    setActivePath(path);
+    filesRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  function onCodeClick(e: ReactMouseEvent<HTMLPreElement>) {
+    if (!selectedFile || window.getSelection()?.toString()) return;
+    const line = (e.target as HTMLElement).closest<HTMLElement>("[data-line]");
+    const owner = line && tracer.owners.get(selectedFile.path)?.[Number(line.dataset.line)];
+    if (owner) select({ type: "node", id: owner });
+  }
+  const traceLabel = selectedNode?.name ?? (selectedEdge ? `${graph.nodes.find((n) => n.id === selectedEdge.from)?.name} → ${graph.nodes.find((n) => n.id === selectedEdge.to)?.name}` : "");
+  const tracedLines = trace.reduce((sum, t) => sum + t.lines.length, 0);
 
   const removeSelection = useCallback(() => {
     if (!selection) return;
@@ -142,7 +186,7 @@ export default function Studio() {
     const t = graphTemplates.find((x) => x.id === id);
     if (!t) return;
     commit(t.graph());
-    setSelection(null); setActivePath(""); setFitKey((k) => k + 1);
+    setSelection(null); setPicked({ path: "", key: "" }); setFitKey((k) => k + 1);
     flash(`${t.name} loaded.`);
   }
   async function importJson(file?: File) {
@@ -213,7 +257,7 @@ export default function Studio() {
 
       <section className="studio-stage" aria-label="Board">
         <IsoCanvas graph={graph} selection={selection} stats={stats} fitKey={fitKey}
-          onSelect={setSelection} onMoveStart={checkpoint}
+          onSelect={select} onMoveStart={checkpoint}
           onMove={(id, x, y) => replace((g) => updateNode(g, id, { x, y }))}
           onConnect={connect} onDropKind={add}/>
       </section>
@@ -222,13 +266,15 @@ export default function Studio() {
         {selectedNode ? <NodeInspector key={selectedNode.id} node={selectedNode} graph={graph}
           onChange={(patch, record) => (record ? commit : replace)((g) => updateNode(g, selectedNode.id, patch))}
           onRename={(name) => commit((g) => updateNode(g, selectedNode.id, { name: uniqueName(g, name, selectedNode.id) }))}
-          onSelect={setSelection} onRemove={removeSelection}/>
-          : selectedEdge ? <EdgeInspector graph={graph} edgeId={selectedEdge.id} onRemove={removeSelection} onSelect={setSelection}/>
-          : <Overview graph={graph} warnings={warnings} onSelect={setSelection}/>}
+          onSelect={select} onRemove={removeSelection}
+          code={<CodeLinks trace={trace} active={selectedFile?.path} onOpen={openFile}/>}/>
+          : selectedEdge ? <EdgeInspector graph={graph} edgeId={selectedEdge.id} onRemove={removeSelection} onSelect={select}
+            code={<CodeLinks trace={trace} active={selectedFile?.path} onOpen={openFile}/>}/>
+          : <Overview graph={graph} warnings={warnings} onSelect={select}/>}
       </aside>
     </div>
 
-    <section className="studio-files" aria-label="Generated files">
+    <section ref={filesRef} className="studio-files" aria-label="Generated files">
       <header>
         <div><p className="studio-kicker">Generated output</p><h2>{files.length ? `${files.length} files from your board` : "Add components to generate files"}</h2></div>
         <div className="file-chips">
@@ -236,10 +282,20 @@ export default function Studio() {
             .map(([label, on]) => <span key={String(label)} data-on={on}>{label}</span>)}
         </div>
       </header>
-      {files.length ? <div className="studio-code">
-        <nav>{files.map((file) => <button type="button" key={file.path} aria-current={selectedFile?.path === file.path ? "page" : undefined} onClick={() => setActivePath(file.path)}>
-          <span className="file-dot" data-lang={file.language}/>{file.path}
-        </button>)}</nav>
+      {selection && <div className="trace-bar" role="status">
+        <span className="trace-dot"/>
+        {trace.length
+          ? <span>Showing <b>{tracedLines}</b> line{tracedLines === 1 ? "" : "s"} from <b>{traceLabel}</b> in {trace.length} file{trace.length === 1 ? "" : "s"}</span>
+          : <span><b>{traceLabel}</b> doesn&apos;t generate any lines yet. Connect it to something.</span>}
+        <button type="button" onClick={() => setSelection(null)}>Clear</button>
+      </div>}
+      {files.length ? <div className={`studio-code${selection ? " is-tracing" : ""}`}>
+        <nav>{files.map((file) => {
+          const hits = hitsByPath.get(file.path)?.size;
+          return <button type="button" key={file.path} data-traced={hits ? true : undefined} aria-current={selectedFile?.path === file.path ? "page" : undefined} onClick={() => setActivePath(file.path)}>
+            <span className="file-dot" data-lang={file.language}/><span className="file-name">{file.path}</span>{hits ? <b className="file-hits">{hits}</b> : null}
+          </button>;
+        })}</nav>
         {selectedFile && <div className="studio-code-body">
           <div className="studio-code-bar">
             <strong>{selectedFile.path}</strong>
@@ -248,7 +304,10 @@ export default function Studio() {
               <button type="button" onClick={() => downloadFile(selectedFile)}>Download</button>
             </div>
           </div>
-          <pre><code>{selectedFile.content.split("\n").map((line, i) => <span key={i} className="code-line"><i>{i + 1}</i>{line || " "}</span>)}</code></pre>
+          <pre ref={codeRef} onClick={onCodeClick} title="Click a line to select the tile that generated it"><code>{selectedFile.content.split("\n").map((line, i) => {
+            const owner = tracer.owners.get(selectedFile.path)?.[i];
+            return <span key={i} data-line={i} className={`code-line${selectedHits?.has(i) ? " is-hit" : ""}${owner ? " has-owner" : ""}`}><i>{i + 1}</i>{line || " "}</span>;
+          })}</code></pre>
         </div>}
       </div> : <div className="studio-files-empty">Drop an <b>App service</b> onto the board to generate a Dockerfile and Compose file.</div>}
     </section>
@@ -259,8 +318,19 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   return <label className="insp-field"><span>{label}</span>{children}</label>;
 }
 
-function NodeInspector({ node, graph, onChange, onRename, onSelect, onRemove }: {
-  node: GraphNode; graph: InfraGraph;
+function CodeLinks({ trace, active, onOpen }: { trace: FileTrace[]; active?: string; onOpen: (path: string) => void }) {
+  return <div className="insp-section">
+    <h3>Generated code <small>{trace.reduce((n, t) => n + t.lines.length, 0)} lines</small></h3>
+    {trace.length ? <ul className="insp-code">{trace.map((t) => <li key={t.path}>
+      <button type="button" aria-current={t.path === active ? "true" : undefined} onClick={() => onOpen(t.path)}>
+        <span className="insp-code-path">{t.path}</span><small>{t.lines.length === 1 ? `line ${t.lines[0] + 1}` : `${t.lines.length} lines`}</small>
+      </button>
+    </li>)}</ul> : <p className="insp-muted">Nothing generated yet. Connect this to another component.</p>}
+  </div>;
+}
+
+function NodeInspector({ node, graph, onChange, onRename, onSelect, onRemove, code }: {
+  node: GraphNode; graph: InfraGraph; code: ReactNode;
   onChange: (patch: Partial<GraphNode>, record: boolean) => void;
   onRename: (name: string) => void;
   onSelect: (s: Selection) => void;
@@ -305,11 +375,12 @@ function NodeInspector({ node, graph, onChange, onRename, onSelect, onRemove }: 
       })}</ul> : <p className="insp-muted">Drag the <b>+</b> handle on the tile to another component.</p>}
       {targets.length > 0 && <p className="insp-muted">Can connect to: {targets.join(", ")}.</p>}
     </div>
+    {code}
     <button type="button" className="insp-remove" onClick={onRemove}>Remove {node.name}</button>
   </div>;
 }
 
-function EdgeInspector({ graph, edgeId, onRemove, onSelect }: { graph: InfraGraph; edgeId: string; onRemove: () => void; onSelect: (s: Selection) => void }) {
+function EdgeInspector({ graph, edgeId, onRemove, onSelect, code }: { graph: InfraGraph; edgeId: string; onRemove: () => void; onSelect: (s: Selection) => void; code: ReactNode }) {
   const edge = graph.edges.find((e) => e.id === edgeId)!;
   const a = graph.nodes.find((n) => n.id === edge.from), b = graph.nodes.find((n) => n.id === edge.to);
   if (!a || !b) return null;
@@ -323,6 +394,7 @@ function EdgeInspector({ graph, edgeId, onRemove, onSelect }: { graph: InfraGrap
       <span>→</span>
       <button type="button" onClick={() => onSelect({ type: "node", id: b.id })}>{nodeCatalog[b.kind].label}<b>{b.name}</b></button>
     </div>
+    {code}
     <button type="button" className="insp-remove" onClick={onRemove}>Remove connection</button>
   </div>;
 }
@@ -343,6 +415,7 @@ function Overview({ graph, warnings, onSelect }: { graph: InfraGraph; warnings: 
       <ol className="insp-steps">
         <li>Drag components from the left onto a tile.</li>
         <li>Drag a tile&apos;s <b>+</b> handle onto another to connect them.</li>
+        <li>Click a tile or connection to highlight the code it generates; click a code line to find its tile.</li>
         <li>Move tiles by dragging; pan the board by dragging empty space.</li>
         <li>Download the ZIP when the files look right.</li>
       </ol>
